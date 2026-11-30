@@ -208,7 +208,7 @@ def end_of_run(
 # A browser that went away mid-run
 # --------------------------------------------------------------------------- #
 # What each driver raises once the browser behind it is gone, measured
-# 2026-11-27 by killing a local Chromium under each one. Over CDP Playwright
+# 2026-11-27/30 by killing a local Chromium under each one. Over CDP Playwright
 # still reports the page open and the browser connected afterwards, so the
 # exception is the only sign. A page that is only navigating raises other
 # errors ("page is navigating", "Execution context was destroyed"), which
@@ -216,7 +216,8 @@ def end_of_run(
 _BROWSER_GONE_TYPES = ("TargetClosedError", "InvalidSessionIdException")
 _BROWSER_GONE_RE = re.compile(
     r"Target page, context or browser has been closed"        # Playwright
-    r"|Session closed\. Most likely the page has been closed"  # pyppeteer
+    r"|Session closed\. Most likely the page has been closed"  # pyppeteer, between two calls
+    r"|Protocol error [\w.]+: Target closed"                   # pyppeteer, a call in flight
     r"|invalid session id")                                    # Selenium
 
 

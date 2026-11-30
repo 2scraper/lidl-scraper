@@ -1262,6 +1262,8 @@ _GONE_SHAPES = {
                                   "Most likely the page has been closed."),
     "selenium": ("InvalidSessionIdException", "Message: invalid session id"),
 }
+# pyppeteer, when the browser dies with the read already in flight (2026-11-30)
+_PYPPETEER_IN_FLIGHT = ("NetworkError", "Protocol error Runtime.callFunctionOn: Target closed.")
 
 
 def _page_read(engine, html):
@@ -1490,8 +1492,8 @@ def _():
 
 @check("browser_gone: only a closed browser, never a page that is navigating")
 def _():
-    for name, message in _GONE_SHAPES.values():
-        assert run_policy.browser_gone(type(name, (Exception,), {})(message)), name
+    for name, message in list(_GONE_SHAPES.values()) + [_PYPPETEER_IN_FLIGHT]:
+        assert run_policy.browser_gone(type(name, (Exception,), {})(message)), message
     assert run_policy.browser_gone(run_policy.BrowserClosed("the CDP connection dropped"))
     for message in ("Page.content: Unable to retrieve content because the page is navigating and changing the content.",
                     "Execution context was destroyed, most likely because of a navigation.",
