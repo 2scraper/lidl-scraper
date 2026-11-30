@@ -129,6 +129,14 @@ def _resolve_start_url(args: argparse.Namespace) -> Optional[str]:
     return rp.resolve_start_url(args)
 
 
+def _quit_quietly(driver) -> None:
+    """Quit a driver whose browser may already be gone."""
+    try:
+        driver.quit()
+    except Exception:  # noqa: BLE001 — the browser is gone; nothing left to close
+        pass
+
+
 def _dump_path(out_path: str) -> str:
     stem = Path(out_path).with_suffix("")
     return f"{stem}_debug.html"
@@ -259,73 +267,89 @@ def scrape_search(
     rounds = 0
     loop_reason = rp.STOP_MAX_SCROLLS
 
-    for round_num in range(args.max_scrolls + 1):
-        rounds = round_num
-        html = driver.page_source
-        captcha_detected = detect_from_html(html, lp.BOT_CHALLENGE_MARKERS)
-        cards_present = lp.count_result_cards(html) > 0
-        if captcha_detected and not cards_present:
-            blocked = True
-        captcha_result = _maybe_solve_captcha(
-            html=html, url=start_url, client=client, policy=args.solve_captcha,
-            budget=budget, min_score=args.min_score,
-        )
-        if captcha_result and captcha_result.get("action") in rp.UNSOLVED_ACTIONS:
-            if lp.count_result_cards(html) == 0:
+    # A browser that closes mid-run is a transport failure: the rows
+    # gathered so far are kept (exit 6) instead of a crash (exit 1).
+    loop_done = False
+    try:
+        for round_num in range(args.max_scrolls + 1):
+            rounds = round_num
+            html = driver.page_source
+            captcha_detected = detect_from_html(html, lp.BOT_CHALLENGE_MARKERS)
+            cards_present = lp.count_result_cards(html) > 0
+            if captcha_detected and not cards_present:
                 blocked = True
+            captcha_result = _maybe_solve_captcha(
+                html=html, url=start_url, client=client, policy=args.solve_captcha,
+                budget=budget, min_score=args.min_score,
+            )
+            if captcha_result and captcha_result.get("action") in rp.UNSOLVED_ACTIONS:
+                if lp.count_result_cards(html) == 0:
+                    blocked = True
 
-        result = lp.safe_parse_search_results(
-            html, zip_code=args.zip_code, store_id=args.store_id, max_results=args.max_results,
-        )
-        round_skus = {_sku_key(p) for p in result.products}
-        new_skus = round_skus - seen_skus
-        page_height = int(driver.execute_script("return document.body.scrollHeight") or 0)
-        if new_skus:
-            for p in result.products:
-                if _sku_key(p) in new_skus:
-                    merged.append(p)
-            seen_skus |= new_skus
-            stall = 0
-        else:
-            if previous_height == page_height:
-                stall += 1
-            else:
-                stall = 0
-        previous_height = page_height
-
-        if result.products:
-            blocked = False
-
-        if len(merged) >= args.max_results:
-            merged = merged[: args.max_results]
-            loop_reason = rp.STOP_MAX_RESULTS
-            break
-        if round_num >= args.max_scrolls:
-            loop_reason = rp.STOP_MAX_SCROLLS
-            break
-
-        try:
-            load_more = driver.find_elements("css selector", "button.s-load-more__button")
-            can_load_more = bool(load_more and load_more[0].is_displayed() and load_more[0].is_enabled())
-            if not new_skus and stall > 0 and not clicked_last_round and can_load_more:
-                driver.execute_script("arguments[0].click();", load_more[0])
-                clicked_last_round = True
+            result = lp.safe_parse_search_results(
+                html, zip_code=args.zip_code, store_id=args.store_id, max_results=args.max_results,
+            )
+            round_skus = {_sku_key(p) for p in result.products}
+            new_skus = round_skus - seen_skus
+            page_height = int(driver.execute_script("return document.body.scrollHeight") or 0)
+            if new_skus:
+                for p in result.products:
+                    if _sku_key(p) in new_skus:
+                        merged.append(p)
+                seen_skus |= new_skus
                 stall = 0
             else:
-                if stall >= args.stall_rounds:
-                    loop_reason = rp.STOP_STALLED
-                    break
-                driver.execute_script(
-                    "window.scrollBy(0, Math.max(Math.floor(window.innerHeight * 0.8), 600));"
-                )
-                clicked_last_round = False
-        except WebDriverException as exc:
-            log.warning("Scroll failed, stopping pagination early: %s", exc)
-            scroll_error = True
-            break
-        time.sleep(args.scroll_delay)
+                if previous_height == page_height:
+                    stall += 1
+                else:
+                    stall = 0
+            previous_height = page_height
 
-    final_html = driver.page_source
+            if result.products:
+                blocked = False
+
+            if len(merged) >= args.max_results:
+                merged = merged[: args.max_results]
+                loop_reason = rp.STOP_MAX_RESULTS
+                break
+            if round_num >= args.max_scrolls:
+                loop_reason = rp.STOP_MAX_SCROLLS
+                break
+
+            try:
+                load_more = driver.find_elements("css selector", "button.s-load-more__button")
+                can_load_more = bool(load_more and load_more[0].is_displayed() and load_more[0].is_enabled())
+                if not new_skus and stall > 0 and not clicked_last_round and can_load_more:
+                    driver.execute_script("arguments[0].click();", load_more[0])
+                    clicked_last_round = True
+                    stall = 0
+                else:
+                    if stall >= args.stall_rounds:
+                        loop_reason = rp.STOP_STALLED
+                        break
+                    driver.execute_script(
+                        "window.scrollBy(0, Math.max(Math.floor(window.innerHeight * 0.8), 600));"
+                    )
+                    clicked_last_round = False
+            except WebDriverException as exc:
+                if rp.browser_gone(exc):
+                    raise  # handled once, below the loop
+                log.warning("Scroll failed, stopping pagination early: %s", exc)
+                scroll_error = True
+                break
+            time.sleep(args.scroll_delay)
+
+        loop_done = True
+        final_html = driver.page_source
+    except Exception as exc:  # noqa: BLE001 — only a closed browser is handled here
+        if not rp.browser_gone(exc):
+            raise
+        rp.log_browser_closed(exc, round_num=rounds, collected=len(merged), logger=log)
+        _quit_quietly(driver)
+        # Every round done and only the closing re-read lost: no failed round.
+        return (merged[: args.max_results], blocked, True, rounds if loop_done else rounds - 1,
+                not loop_done, rp.STOP_BROWSER_CLOSED)
+
     stop_reason, shortfall, _ = rp.end_of_run(
         final_html=final_html, collected=len(merged), max_results=args.max_results,
         blocked=blocked, loop_reason=loop_reason, scroll_failed=scroll_error,

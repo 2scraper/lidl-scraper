@@ -1252,6 +1252,26 @@ class _FakeResponse:
         self.status = status
 
 
+# A browser that dies mid-run: the Nth read of the page raises what that
+# driver raises once its browser is gone (class name and text measured
+# 2026-11-27 by killing a local Chromium under each driver).
+_GONE = {"on_read": None, "reads": 0}
+_GONE_SHAPES = {
+    "playwright": ("TargetClosedError", "Page.content: Target page, context or browser has been closed"),
+    "puppeteer": ("NetworkError", "Protocol Error (Runtime.callFunctionOn): Session closed. "
+                                  "Most likely the page has been closed."),
+    "selenium": ("InvalidSessionIdException", "Message: invalid session id"),
+}
+
+
+def _page_read(engine, html):
+    _GONE["reads"] += 1
+    if _GONE["on_read"] is not None and _GONE["reads"] >= _GONE["on_read"]:
+        name, message = _GONE_SHAPES[engine]
+        raise type(name, (Exception,), {})(message)
+    return html
+
+
 class _PWLocator:
     @property
     def first(self):
@@ -1272,7 +1292,7 @@ class _PWPage:
         return None
 
     async def content(self):
-        return self.html
+        return _page_read("playwright", self.html)
 
     async def evaluate(self, js, *a):
         return 1000 if "scrollHeight" in js else None
@@ -1325,7 +1345,7 @@ class _PPPage:
         return _FakeResponse(200)
 
     async def content(self):
-        return self.html
+        return _page_read("puppeteer", self.html)
 
     async def evaluate(self, js, *a):
         return 1000 if "scrollHeight" in js else None
@@ -1350,7 +1370,11 @@ class _PPBrowser:
 
 class _SEDriver:
     def __init__(self, html):
-        self.page_source = html
+        self.html = html
+
+    @property
+    def page_source(self):
+        return _page_read("selenium", self.html)
 
     def set_page_load_timeout(self, s):
         pass
@@ -1438,6 +1462,60 @@ def _():
         code, purchases, meta, wrote = _drive_engine(name, html, ["--max-results", "3"])
         assert code == output_writer.EXIT_OK, f"{name}: exit {code}"
         assert meta["product_count"] == 3 and meta["stop_reason"] == "max_results", meta
+
+
+@check("each engine: a browser that closes mid-run keeps the rows gathered before it (exit 6), or exits 5 with none")
+def _():
+    # Live, 2026-11-27: with Chromium killed under the run, Selenium's
+    # InvalidSessionIdException and pyppeteer's "Session closed" escaped the
+    # scroll loop and the run ended as a crash (exit 1); Playwright's
+    # TargetClosedError does the same from any page read after navigation.
+    html = _REAL_CAPTURE_FIXTURE.read_text(encoding="utf-8")
+    try:
+        for name in ("playwright", "selenium", "puppeteer"):
+            # read 1 is round 1 (rows), read 2 is round 2: the browser is gone
+            _GONE.update(on_read=2, reads=0)
+            code, _, meta, wrote = _drive_engine(name, html, ["--max-results", "100", "--stall-rounds", "5"])
+            assert code == output_writer.EXIT_PARTIAL, f"{name}: closed browser after rows exited {code}"
+            assert wrote and meta and meta["status"] == "partial", f"{name}: rows not written: {meta}"
+            assert meta["product_count"] > 0 and meta["stop_reason"] == "browser_closed", meta
+            assert meta["failed_pages"] == [2], f"{name}: failed rounds {meta['failed_pages']}"
+            _GONE.update(on_read=1, reads=0)
+            code, _, meta, wrote = _drive_engine(name, html)
+            assert code == output_writer.EXIT_NOT_OBTAINED, f"{name}: closed browser before any row exited {code}"
+            assert not wrote and meta is None, f"{name}: wrote output for a run that obtained nothing"
+    finally:
+        _GONE.update(on_read=None, reads=0)
+
+
+@check("browser_gone: only a closed browser, never a page that is navigating")
+def _():
+    for name, message in _GONE_SHAPES.values():
+        assert run_policy.browser_gone(type(name, (Exception,), {})(message)), name
+    assert run_policy.browser_gone(run_policy.BrowserClosed("the CDP connection dropped"))
+    for message in ("Page.content: Unable to retrieve content because the page is navigating and changing the content.",
+                    "Execution context was destroyed, most likely because of a navigation.",
+                    "Page.goto: net::ERR_CONNECTION_CLOSED at https://www.lidl.com/"):
+        assert not run_policy.browser_gone(Exception(message)), message
+
+
+@check("puppeteer: a page read that never settles on a dropped connection is a closed browser, not a hang")
+def _():
+    class _Conn:
+        _connected = False
+
+    class _Browser:
+        _connection = _Conn()
+
+    saved = puppeteer_scraper.READ_TIMEOUT_S
+    puppeteer_scraper.READ_TIMEOUT_S = 0.05
+    try:
+        asyncio.run(puppeteer_scraper._read(_Browser(), asyncio.sleep(60)))
+        raise AssertionError("a read that never settles returned")
+    except run_policy.BrowserClosed:
+        pass
+    finally:
+        puppeteer_scraper.READ_TIMEOUT_S = saved
 
 
 @check("each engine creates the solve budget ONCE per page, outside the scroll and retry loops")

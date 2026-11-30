@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import re
 from typing import Optional, Tuple
 
 import lidl_parser as lp
@@ -159,6 +160,7 @@ STOP_NAVIGATION_FAILED = "navigation_failed"
 STOP_CDP_CONNECT_FAILED = "cdp_connect_failed"
 STOP_BLOCKED = "blocked"
 STOP_NO_MATCH = "no_match"
+STOP_BROWSER_CLOSED = "browser_closed"
 
 
 def end_of_run(
@@ -200,6 +202,47 @@ def end_of_run(
         )
         return STOP_INCOMPLETE_GRID, True, False
     return loop_reason, False, False
+
+
+# --------------------------------------------------------------------------- #
+# A browser that went away mid-run
+# --------------------------------------------------------------------------- #
+# What each driver raises once the browser behind it is gone, measured
+# 2026-11-27 by killing a local Chromium under each one. Over CDP Playwright
+# still reports the page open and the browser connected afterwards, so the
+# exception is the only sign. A page that is only navigating raises other
+# errors ("page is navigating", "Execution context was destroyed"), which
+# stay what they were.
+_BROWSER_GONE_TYPES = ("TargetClosedError", "InvalidSessionIdException")
+_BROWSER_GONE_RE = re.compile(
+    r"Target page, context or browser has been closed"        # Playwright
+    r"|Session closed\. Most likely the page has been closed"  # pyppeteer
+    r"|invalid session id")                                    # Selenium
+
+
+class BrowserClosed(RuntimeError):
+    """Raised by an engine's own bounded read when the CDP connection has
+    dropped without the driver saying so."""
+
+
+def browser_gone(exc: BaseException) -> bool:
+    """True when `exc` means the browser itself is gone, not a busy page."""
+    return (isinstance(exc, BrowserClosed) or type(exc).__name__ in _BROWSER_GONE_TYPES
+            or bool(_BROWSER_GONE_RE.search(str(exc))))
+
+
+def log_browser_closed(exc: BaseException, *, round_num: int, collected: int, logger) -> None:
+    """One line for a browser that closed mid-run: a transport failure, so
+    the run exits 6 with the rows gathered before it, or 5 with none."""
+    from proxy_pool import redact_credentials  # local: keeps this module light to import
+
+    text = str(exc).strip()
+    detail = redact_credentials(text.splitlines()[0][:200]) if text else ""
+    logger.error(
+        "The browser closed during scroll round %d (%s: %s) — a transport failure, not an "
+        "empty or blocked page; keeping the %d products gathered before it.",
+        round_num + 1, type(exc).__name__, detail, collected,
+    )
 
 
 def warn_if_nothing_found(*, collected: int, blocked: bool, stop_reason: str, logger) -> None:
