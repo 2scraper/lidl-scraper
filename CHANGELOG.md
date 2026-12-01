@@ -16,6 +16,13 @@ rather than being a silent violation of that.
 - CI only: the scheduled canary now starts at 08:07 UTC (Mondays) instead of 06:37, so canaries that share one Scraping Browser profile no longer start at the same time and lock each other out.
 - README "Local-first" now records a dated live measurement of the no-proxy, no-key default (2026-11-05: complete runs from a Helsinki datacentre server and a GitHub Actions runner, no bot challenge) instead of saying the access conditions were never measured on this site.
 
+### Fixed
+
+- A browser that closes mid-run no longer crashes the run or throws away the products already gathered.
+  > Behaviour change: such a run now exits **6** (partial, the products gathered before it written, the failed scroll round in `failed_pages`, `stop_reason: browser_closed`) or **5** (none gathered yet) instead of **1** (crash).
+
+  Measured 2026-11-27 by killing the local Chromium under each engine after the search page loaded: Selenium's `InvalidSessionIdException` and pyppeteer's "Session closed" (or "Target closed", when the read was already in flight) escaped the scroll loop as an unhandled error. Playwright's `TargetClosedError` from a page read in the scroll loop would have done the same (that kill landed in its navigation wait, which already retried and exited 5). All three engines now treat a closed browser as a transport failure. pyppeteer's page reads in the scroll loop are bounded (15 s), and a read still pending on a dropped connection counts as a closed browser instead of hanging. A page that is only navigating is handled as before.
+
 ## [0.4.4] — 2026-10-19
 
 ### Fixed

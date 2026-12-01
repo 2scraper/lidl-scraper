@@ -60,6 +60,12 @@ from scraper_api_client import TwoCaptchaClient
 ENGINE_NAME = "puppeteer"
 NAV_TIMEOUT_MS = 30_000
 READINESS_WAIT_S = 3.0
+# Closing what is left of a browser that died mid-run must not hang the run.
+CLOSE_TIMEOUT_S = 10.0
+# A page read is quick; past this the connection is checked. With the
+# browser killed between two calls, page.content() can never settle
+# (measured 2026-11-27).
+READ_TIMEOUT_S = 15.0
 # pyppeteer's connect() never returns when the endpoint refuses the
 # WebSocket: the Scraping Browser API answers 500 "profile_locked" while
 # another session still holds the profile, pyppeteer's receive loop dies
@@ -120,6 +126,26 @@ def _default_out(fmt: str) -> str:
 
 def _resolve_start_url(args: argparse.Namespace) -> Optional[str]:
     return rp.resolve_start_url(args)
+
+
+async def _read(browser, awaitable):
+    """One bounded call into the page. A read still pending after
+    READ_TIMEOUT_S on a dropped CDP connection is a closed browser."""
+    try:
+        return await asyncio.wait_for(awaitable, READ_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        connection = getattr(browser, "_connection", None)
+        if connection is not None and not getattr(connection, "_connected", True):
+            raise rp.BrowserClosed("the CDP connection dropped") from None
+        raise
+
+
+async def _close_quietly(closing) -> None:
+    """Close what is left of a browser that may already be gone, bounded."""
+    try:
+        await asyncio.wait_for(closing, CLOSE_TIMEOUT_S)
+    except Exception:  # noqa: BLE001 — the browser is gone; nothing left to close
+        pass
 
 
 def _dump_path(out_path: str) -> str:
@@ -293,72 +319,88 @@ async def scrape_search(
     rounds = 0
     loop_reason = rp.STOP_MAX_SCROLLS
 
-    for round_num in range(args.max_scrolls + 1):
-        rounds = round_num
-        html = await page.content()
-        captcha_detected = detect_from_html(html, lp.BOT_CHALLENGE_MARKERS)
-        cards_present = lp.count_result_cards(html) > 0
-        if captcha_detected and not cards_present:
-            blocked = True
-        captcha_result = await _maybe_solve_captcha(
-            html=html, url=start_url, client=client, policy=args.solve_captcha,
-            budget=budget, min_score=args.min_score,
-        )
-        if captcha_result and captcha_result.get("action") in rp.UNSOLVED_ACTIONS:
-            if lp.count_result_cards(html) == 0:
+    # A browser that closes mid-run is a transport failure: the rows
+    # gathered so far are kept (exit 6) instead of a crash (exit 1).
+    loop_done = False
+    try:
+        for round_num in range(args.max_scrolls + 1):
+            rounds = round_num
+            html = await _read(browser, page.content())
+            captcha_detected = detect_from_html(html, lp.BOT_CHALLENGE_MARKERS)
+            cards_present = lp.count_result_cards(html) > 0
+            if captcha_detected and not cards_present:
                 blocked = True
+            captcha_result = await _maybe_solve_captcha(
+                html=html, url=start_url, client=client, policy=args.solve_captcha,
+                budget=budget, min_score=args.min_score,
+            )
+            if captcha_result and captcha_result.get("action") in rp.UNSOLVED_ACTIONS:
+                if lp.count_result_cards(html) == 0:
+                    blocked = True
 
-        result = lp.safe_parse_search_results(
-            html, zip_code=args.zip_code, store_id=args.store_id, max_results=args.max_results,
-        )
-        round_skus = {_sku_key(p) for p in result.products}
-        new_skus = round_skus - seen_skus
-        page_height = await page.evaluate("() => document.body.scrollHeight")
-        if new_skus:
-            for p in result.products:
-                if _sku_key(p) in new_skus:
-                    merged.append(p)
-            seen_skus |= new_skus
-            stall = 0
-        else:
-            if previous_height == page_height:
-                stall += 1
-            else:
-                stall = 0
-        previous_height = page_height
-
-        if result.products:
-            blocked = False
-
-        if len(merged) >= args.max_results:
-            merged = merged[: args.max_results]
-            loop_reason = rp.STOP_MAX_RESULTS
-            break
-        if round_num >= args.max_scrolls:
-            loop_reason = rp.STOP_MAX_SCROLLS
-            break
-
-        try:
-            load_more = await page.querySelector("button.s-load-more__button")
-            if not new_skus and stall > 0 and not clicked_last_round and load_more is not None:
-                await page.evaluate("(button) => button.click()", load_more)
-                clicked_last_round = True
+            result = lp.safe_parse_search_results(
+                html, zip_code=args.zip_code, store_id=args.store_id, max_results=args.max_results,
+            )
+            round_skus = {_sku_key(p) for p in result.products}
+            new_skus = round_skus - seen_skus
+            page_height = await _read(browser, page.evaluate("() => document.body.scrollHeight"))
+            if new_skus:
+                for p in result.products:
+                    if _sku_key(p) in new_skus:
+                        merged.append(p)
+                seen_skus |= new_skus
                 stall = 0
             else:
-                if stall >= args.stall_rounds:
-                    loop_reason = rp.STOP_STALLED
-                    break
-                await page.evaluate(
-                    "() => window.scrollBy(0, Math.max(Math.floor(window.innerHeight * 0.8), 600))"
-                )
-                clicked_last_round = False
-        except Exception as exc:  # noqa: BLE001 — a scroll failure ends the loop, not the run
-            log.warning("Scroll failed, stopping pagination early: %s", exc)
-            scroll_error = True
-            break
-        await asyncio.sleep(args.scroll_delay)
+                if previous_height == page_height:
+                    stall += 1
+                else:
+                    stall = 0
+            previous_height = page_height
 
-    final_html = await page.content()
+            if result.products:
+                blocked = False
+
+            if len(merged) >= args.max_results:
+                merged = merged[: args.max_results]
+                loop_reason = rp.STOP_MAX_RESULTS
+                break
+            if round_num >= args.max_scrolls:
+                loop_reason = rp.STOP_MAX_SCROLLS
+                break
+
+            try:
+                load_more = await _read(browser, page.querySelector("button.s-load-more__button"))
+                if not new_skus and stall > 0 and not clicked_last_round and load_more is not None:
+                    await _read(browser, page.evaluate("(button) => button.click()", load_more))
+                    clicked_last_round = True
+                    stall = 0
+                else:
+                    if stall >= args.stall_rounds:
+                        loop_reason = rp.STOP_STALLED
+                        break
+                    await _read(browser, page.evaluate(
+                        "() => window.scrollBy(0, Math.max(Math.floor(window.innerHeight * 0.8), 600))"
+                    ))
+                    clicked_last_round = False
+            except Exception as exc:  # noqa: BLE001 — a scroll failure ends the loop, not the run
+                if rp.browser_gone(exc):
+                    raise  # handled once, below the loop
+                log.warning("Scroll failed, stopping pagination early: %s", exc)
+                scroll_error = True
+                break
+            await asyncio.sleep(args.scroll_delay)
+
+        loop_done = True
+        final_html = await _read(browser, page.content())
+    except Exception as exc:  # noqa: BLE001 — only a closed browser is handled here
+        if not rp.browser_gone(exc):
+            raise
+        rp.log_browser_closed(exc, round_num=rounds, collected=len(merged), logger=log)
+        await _close_quietly(browser.close())
+        # Every round done and only the closing re-read lost: no failed round.
+        return (merged[: args.max_results], blocked, True, rounds if loop_done else rounds - 1,
+                not loop_done, rp.STOP_BROWSER_CLOSED)
+
     stop_reason, shortfall, _ = rp.end_of_run(
         final_html=final_html, collected=len(merged), max_results=args.max_results,
         blocked=blocked, loop_reason=loop_reason, scroll_failed=scroll_error,
