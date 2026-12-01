@@ -511,6 +511,13 @@ page's schema.org `Product` block. Picking a store calls Lidl's store API
 with the public key the site's own store search sends, read from the site at
 run time.
 
+### Is there a Lidl scraper API?
+
+No hosted API: this is a command-line tool you run yourself, and one command
+writes the rows to JSON or CSV with a `.meta.json` file beside them that
+records whether the run completed. To run it on a schedule, put the
+[Quick start](#quick-start) command in cron or a CI job.
+
 ### Is it legal to scrape lidl.com?
 
 This is not legal advice. Scraping public pages is permitted in many
