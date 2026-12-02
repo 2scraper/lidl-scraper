@@ -339,6 +339,7 @@ def _():
     assert p.has_auth
     masked = p.masked()
     assert "secretpass" not in masked
+    assert "user" not in masked, masked  # the login is hidden too
     assert "host.example" in masked
 
 

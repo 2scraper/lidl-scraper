@@ -63,7 +63,9 @@ class Proxy:
         return bool(self.login)
 
     def masked(self) -> str:
-        auth = f"{self.login}=***@" if self.login else ""
+        # The login too: a 2Captcha proxy login names the account, and it was
+        # printed in public canary logs (seen 2026-12-02).
+        auth = "***:***@" if self.login else ""
         return f"{self.scheme}://{auth}{self.host}:{self.port}"
 
     def server_only(self) -> str:
